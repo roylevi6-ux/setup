@@ -1,0 +1,83 @@
+#!/bin/bash
+# Sets up a new Mac. Run it with the one line you were given; running it again is always safe.
+# It holds nothing private: the setup itself comes from a private place this Mac must be let into first.
+main() {
+  OWNER=roylevi6-ux; REPO=work-setup; HOME_COPY="$HOME/.work-setup"
+  KEY="$HOME/.ssh/$REPO"; LOG="$HOME/Library/Logs/work-setup.log"; BREW=/opt/homebrew/bin/brew
+  mkdir -p "$HOME/Library/Logs"; echo "== $(date)" >>"$LOG"; printf '\033]0;Setting up this Mac\007\033[8;40;120t'   # title, and a window wide enough to read
+  caffeinate -i -w $$ &                                   # don't fall asleep half way
+
+  echo; echo "Setting up this Mac. First a quick look; nothing is changed yet."
+  [ "$(id -u)" != 0 ] || stop "This was started as the system administrator." "Open a normal Terminal window and paste the line again."
+  [ "$(uname -m)" = arm64 ] || stop "This Mac has an Intel chip, and the kit only supports Apple chips." "Tell Claude on your other Mac."
+  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 15 ] || stop "This macOS is too old." "Update it in System Settings > General > Software Update, then paste the line again."
+  if [ ! -x "$BREW" ]; then   # only the first run installs a lot; a later run must work even if IT has tightened things
+    id -Gn | grep -qw admin || stop "Your user can't install apps on this Mac." "Ask IT to make you an administrator, then paste the line again."
+    [ "$(df -g / | awk 'NR==2 {print $4}')" -ge 25 ] || stop "There is less than 25 GB of free space." "Free some space, then paste the line again."
+    for site in https://github.com https://raw.githubusercontent.com https://formulae.brew.sh https://claude.ai/install.sh; do
+      curl -sSL -m 20 -o /dev/null "$site" 2>>"$LOG" || stop "This Mac can't reach $site." "Check the Wi-Fi. If other pages open, the network blocks it: ask IT to allow it."
+    done
+  fi
+  ok "This Mac is fine for the kit"
+  profiles status -type enrollment 2>/dev/null | grep -q "MDM enrollment: Yes" && echo "  -  IT manages this Mac. That's fine; if IT blocks an app, the list at the end will say so."
+  guards=$(systemextensionsctl list 2>/dev/null | grep "activated enabled" | awk -F'\t' '{print $5}' | sort -u | paste -sd, -)
+  [ -z "$guards" ] || echo "  -  Security software is running ($guards). If it blocks an app, the list at the end will say so."
+
+  if [ ! -x "$BREW" ]; then
+    echo; echo "Type this Mac's password and press Enter. Nothing shows while you type; that's normal."
+    sudo -v || stop "The password didn't work." "Paste the line again and retry."
+    while sleep 50; do kill -0 $$ 2>/dev/null && sudo -n -v || exit; done 2>/dev/null &
+    KEEP=$!; disown                                       # so that stopping it later prints nothing
+  fi
+
+  # This Mac's own key. The private half never leaves this Mac; GitHub's identity is fixed here, never guessed.
+  mkdir -p -m 700 "$HOME/.ssh"
+  [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "$REPO" -f "$KEY"
+  GH_ID="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+  printf 'github.com %s\n[ssh.github.com]:443 %s\n' "$GH_ID" "$GH_ID" >"$KEY.hosts"
+  SSH="ssh -F /dev/null -i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$KEY.hosts"
+  if [ ! -f "$HOME_COPY/install.sh" ] && ! let_in; then
+    CODE=$(ssh-keygen -lf "$KEY.pub" | awk '{print $2}'); FILE="$HOME/Desktop/send-to-my-other-mac.pub"
+    echo; echo "YOUR ONE JOB NOW: let this Mac in."
+    if cp "$KEY.pub" "$FILE" 2>>"$LOG"; then
+      echo "  1. On the Desktop there is a new file, send-to-my-other-mac.pub. AirDrop it to your other Mac."
+      echo "     (AirDrop not working? Take a photo of this window and send it in the chat there instead.)"
+    else echo "  1. Take a photo of this window and send it in the chat on your other Mac."; fi
+    echo "  2. On your other Mac, open the Orca project and say:"
+    echo "     Let the new Mac in, using the let-in page in docs. Its code ends in ${CODE: -6}"
+    echo "  3. Claude there shows you the full code. Say yes only if it is exactly this one:"
+    echo; echo "     Code:  $CODE"; echo; echo "     Key (only for the photo):"; echo "     $(cut -d' ' -f1,2 "$KEY.pub")"; echo
+    echo "This window carries on by itself. The key isn't a secret, so sending it is safe."
+  fi
+
+  if [ ! -x "$BREW" ]; then
+    echo; echo "Meanwhile: installing Homebrew, the app installer. It takes 3 to 15 minutes, with a dot every 10 seconds."
+    NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" </dev/null >>"$LOG" 2>&1 &
+    dots $!; kill "$KEEP" 2>/dev/null; sudo -k
+    [ -x "$BREW" ] || stop "Homebrew didn't install." "Paste the line again. If it stops here twice, send the file $LOG to your other Mac."
+  fi
+  ok "Homebrew is ready"; eval "$("$BREW" shellenv)"
+
+  if [ -f "$HOME_COPY/install.sh" ]; then                  # been here before: newest version if still let in, else the one here
+    let_in && git -C "$HOME_COPY" fetch -q --depth 1 "$URL/$OWNER/$REPO.git" main 2>>"$LOG" && git -C "$HOME_COPY" reset -q --hard FETCH_HEAD
+    exec /bin/bash "$HOME_COPY/install.sh"
+  fi
+  if ! let_in; then
+    printf '  …  Waiting for your other Mac to let this one in (a dot every 10 seconds) '
+    until let_in; do printf .; sleep 10; done; echo
+  fi
+  ok "This Mac has been let in"; rm -f "$HOME/Desktop/send-to-my-other-mac.pub" 2>/dev/null
+  rm -rf "$HOME_COPY"
+  git clone -q --depth 1 -c core.sshCommand="$SSH" "$URL/$OWNER/$REPO.git" "$HOME_COPY" 2>>"$LOG" ||
+    stop "The setup files didn't download." "Paste the line again; it continues from here."
+  exec /bin/bash "$HOME_COPY/install.sh"
+}
+ok()   { echo "  ✓  $1"; }
+stop() { echo; echo "STOPPED: $1"; echo "WHAT TO DO: $2"; echo "Nothing is broken, and what is already done stays done."; exit 1; }
+dots() { printf '  …  '; while kill -0 "$1" 2>/dev/null; do printf .; sleep 10; done; echo; }
+let_in() {   # is the key accepted? tries GitHub's normal door, then its second one for networks that block the first
+  for URL in ssh://git@github.com:22 ssh://git@ssh.github.com:443; do
+    $SSH -T "$URL" </dev/null 2>&1 | grep -q "successfully authenticated" && return 0
+  done; return 1
+}
+main "$@"
